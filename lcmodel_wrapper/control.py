@@ -13,6 +13,7 @@
 ####################################################################################################
 
 import os
+import re
 from typing import List, Optional, Tuple
 
 
@@ -80,18 +81,20 @@ def build_control(path2basis: str, n_points: int, bandwidth: float, central_freq
 #**************************#
 #   load + override file   #
 #**************************#
-def load_control(control_path: str, path2basis: str, ppmlim: Tuple[float, float],
-                 ignore=None) -> List[str]:
-    """Read an existing control file and override basis, ppm limits and, when given,
-    ignored metabolites."""
+def load_control(control_path: str, path2basis: Optional[str] = None,
+                 ppmlim: Optional[Tuple[float, float]] = None, ignore=None) -> List[str]:
+    """Read an existing control file as it is written, but for what is given: the basis
+    set, the ppm limits and the ignored metabolites."""
     ignore = resolve_ignore(ignore)
     with open(control_path, "r") as fh:
         control = [line for line in fh.read().splitlines()
                    if ignore is None or not line.startswith(("chomit(", "nomit="))]
 
-    set_key(control, "filbas", f"'{os.path.abspath(path2basis)}'")
-    set_key(control, "ppmst", ppmlim[1])
-    set_key(control, "ppmend", ppmlim[0])
+    if path2basis is not None:
+        set_key(control, "filbas", f"'{os.path.abspath(path2basis)}'")
+    if ppmlim is not None:
+        set_key(control, "ppmst", ppmlim[1])
+        set_key(control, "ppmend", ppmlim[0])
     for line in _omit_lines(ignore):
         key, _, value = line.partition("=")
         set_key(control, key, value)
@@ -116,14 +119,46 @@ def set_params(control: List[str], params: dict) -> List[str]:
     return control
 
 
+#**********************#
+#   a key's own line   #
+#**********************#
+def _assigning(key: str) -> "re.Pattern":
+    """A line that sets *key*: LCModel's namelist ignores case and the spaces around "=",
+    and a line may end in a comma, as the control files LCModel's own GUI writes
+    (" FILBAS='...'") do."""
+    return re.compile(rf"\s*{re.escape(key)}\s*=\s*(.*?)\s*,?\s*", re.IGNORECASE)
+
+
+#*********************************#
+#   read a key of a control set   #
+#*********************************#
+def get_key(control: List[str], key: str) -> Optional[str]:
+    """The value of "key=value" as written, without its quotes; None where it is not set."""
+    values = [found.group(1).strip("'\"") for found in map(_assigning(key).fullmatch, control)
+              if found]
+    return values[-1] if values else None          # the namelist's last word on it stands
+
+
+#************************#
+#   basis a file names   #
+#************************#
+def basis_of(control_path: str) -> str:
+    """The basis set a control file fits with (its filbas)."""
+    with open(control_path, "r") as fh:
+        basis = get_key(fh.read().splitlines(), "filbas")
+    if basis is None:
+        raise ValueError(f"{control_path} names no basis set (filbas): give one")
+    return basis
+
+
 #********************************#
 #   set a key in a control set   #
 #********************************#
 def set_key(control: List[str], key: str, value) -> List[str]:
-    """Set "key=value" in place; insert before "$END" (or append) if the key is absent."""
-    prefix = f"{key}="
-    for i, line in enumerate(control):
-        if line.startswith(prefix):
+    """Set "key=value" in place, where the namelist's last word on it is; insert before
+    "$END" (or append) if the key is absent."""
+    for i in reversed(range(len(control))):
+        if _assigning(key).fullmatch(control[i]):
             control[i] = f"{key}={value}"
             return control
     end = next((i for i, line in enumerate(control) if line.strip() == "$END"), len(control))

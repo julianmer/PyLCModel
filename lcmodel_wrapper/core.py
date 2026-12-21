@@ -14,6 +14,7 @@
 #                                                                                                  #
 ####################################################################################################
 
+import math
 import multiprocessing as mp
 import os
 import shutil
@@ -64,16 +65,20 @@ class PyLCModel:
 
     Parameters
     ----------
-    path2basis : str
+    path2basis : str, optional
         Path to an LCModel ".basis" file, or (when convert_basis=True) a basis set in
         another format (jMRUI ".txt" folder, FSL-MRS ".json" folder, LCModel ".RAW"
-        folder, or Osprey/FID-A ".mat") to convert.
+        folder, or Osprey/FID-A ".mat") to convert. Optional with a control file, which
+        then fits with the basis set it names.
     control : str, optional
-        Path to an existing control file to use as a template.
+        Path to an existing control file, fitted as it is written but for the basis set,
+        ppm limits and ignored metabolites given here. It must describe the data: its
+        nunfil, deltat and hzpppm are checked against the data's, and filled in from it
+        where it leaves them out.
     multiprocessing : bool
         Fit the batch across multiple processes.
-    ppmlim : (float, float)
-        Analysis window (ppmend, ppmst).
+    ppmlim : (float, float), optional
+        Analysis window (ppmend, ppmst): (0.5, 4.2) unless given, or the control file's.
     conj : bool
         Conjugate the FIDs before fitting (convention dependent).
     ignore : str | list, optional
@@ -113,13 +118,17 @@ class PyLCModel:
         data is known - so a setting or two needs no control file of its own.
     """
 
-    def __init__(self, path2basis, control=None, multiprocessing=False, ppmlim=(0.5, 4.2),
+    def __init__(self, path2basis=None, control=None, multiprocessing=False, ppmlim=None,
                  conj=True, ignore=None, save_path="", path2exec=None,
                  domain="time", sample_points=None, bandwidth=None, central_freq=None,
                  allow_download=True, allow_docker=True, allow_build=True,
                  convert_basis=False, basis_format=None, timeout=900, io_timeout=10,
                  params=None):
 
+        if path2basis is None:
+            if control is None:
+                raise ValueError("give a basis set, or a control file that names one")
+            path2basis = control_mod.basis_of(control)
         if convert_basis:
             conv_dwell = (1.0 / bandwidth) if bandwidth else None
             path2basis = ensure_basis(
@@ -137,7 +146,7 @@ class PyLCModel:
         if domain not in ("time", "freq"):
             raise ValueError("domain must be 'time' or 'freq'")
         self.domain = domain
-        self.ppmlim = ppmlim
+        self.ppmlim = ppmlim if ppmlim is not None else (0.5, 4.2)
 
         self.sample_points = sample_points if sample_points is not None else self.basis.n_points
         self.bandwidth = bandwidth if bandwidth is not None else self.basis.bandwidth
@@ -263,6 +272,30 @@ class PyLCModel:
             setattr(self, key, value)
         if changed and not self._templated:   # a caller-supplied control file is left as given
             self.control = self._build_control()
+        if self._templated:
+            self._check_template(n_points, signals.dwell, signals.central_freq)
+
+    #*********************************#
+    #   a control file for the data   #
+    #*********************************#
+    def _check_template(self, n_points, dwell, central_freq):
+        """A control file given is fitted as written, and LCModel reads nunfil, deltat and
+        hzpppm from it: one made for other data would fit wrong without a word. What it
+        leaves out is taken from the data, what it gets wrong is an error; 0.1 % covers a
+        dwell time or frequency written rounded."""
+        wrong = []
+        for key, value, tolerance in (("nunfil", n_points, 0.0), ("deltat", dwell, 1e-3),
+                                      ("hzpppm", central_freq, 1e-3)):
+            if not value:                     # the data does not say
+                continue
+            written = control_mod.get_key(self.control, key)
+            if written is None:
+                control_mod.set_key(self.control, key, value)
+            elif not math.isclose(float(written.upper().replace("D", "E")), value,
+                                  rel_tol=tolerance):
+                wrong.append(f"{key}={written}, the data {value:g}")
+        if wrong:
+            raise ValueError("the control file is for other data: " + "; ".join(wrong))
 
     #********************#
     #   LCModel fitting   #
